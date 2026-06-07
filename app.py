@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import webbrowser
 from queue import Queue
@@ -12,9 +13,16 @@ from flask import Flask, render_template_string, request, jsonify, Response
 
 app = Flask(__name__)
 
-# 다운로드한 영상이 저장될 폴더
-DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+# 기준 폴더: exe(PyInstaller)면 exe 위치, 아니면 스크립트 위치.
+# (--onefile exe는 임시 폴더에 풀리므로 __file__ 대신 sys.executable을 써야 한다.)
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 저장 폴더를 따로 지정하지 않았을 때 쓰는 기본 폴더
+DEFAULT_DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+os.makedirs(DEFAULT_DOWNLOAD_DIR, exist_ok=True)
 
 
 def find_ffmpeg():
@@ -98,6 +106,19 @@ PAGE = """
             font-family: inherit;
         }
         textarea:focus { border-color: #6c63ff; }
+        input[type="text"] {
+            width: 100%;
+            padding: 14px 16px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            background: rgba(0, 0, 0, 0.25);
+            color: #fff;
+            font-size: 14px;
+            outline: none;
+            transition: border-color 0.2s;
+            font-family: inherit;
+        }
+        input[type="text"]:focus { border-color: #6c63ff; }
         select {
             width: 100%;
             margin-top: 16px;
@@ -201,6 +222,9 @@ PAGE = """
             <option value="1080">1080p · 용량 압축 (720p 원본보다 작게 · 느림)</option>
         </select>
 
+        <label for="savepath" style="margin-top:16px;">저장 폴더 (비우면 기본 폴더)</label>
+        <input type="text" id="savepath" placeholder="예: C:\\Users\\이름\\Videos">
+
         <label for="volume" style="margin-top:16px;">음량 조절</label>
         <select id="volume">
             <option value="auto">자동 음량 키우기 (권장 · 빠름)</option>
@@ -214,7 +238,7 @@ PAGE = """
 
         <div id="results"></div>
         <div id="summary" class="summary"></div>
-        <p class="path">저장 위치: downloads 폴더</p>
+        <p class="path">저장 폴더를 비우면 기본 폴더(downloads)에 저장됩니다.</p>
     </div>
 
     <script>
@@ -222,6 +246,7 @@ PAGE = """
         const urlsEl = document.getElementById('urls');
         const modeEl = document.getElementById('mode');
         const volumeEl = document.getElementById('volume');
+        const savepathEl = document.getElementById('savepath');
         const resultsEl = document.getElementById('results');
         const summaryEl = document.getElementById('summary');
 
@@ -269,7 +294,7 @@ PAGE = """
                 const res = await fetch('/download', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ urls, volume: volumeEl.value, mode: modeEl.value })
+                    body: JSON.stringify({ urls, volume: volumeEl.value, mode: modeEl.value, savepath: savepathEl.value.trim() })
                 });
 
                 const reader = res.body.getReader();
@@ -413,7 +438,7 @@ def estimate_720p_size(info):
     return vsize
 
 
-def compress_to_target(infile, target_bytes, duration, audio_filter, q, index):
+def compress_to_target(infile, target_bytes, duration, audio_filter, q, index, work_dir):
     """1080p 파일을 HEVC 2-pass로 목표 용량에 맞춰 압축한다. 성공 시 결과 파일 경로 반환."""
     base, _ = os.path.splitext(infile)
     outfile = base + ".hevc.mp4"
@@ -438,7 +463,7 @@ def compress_to_target(infile, target_bytes, duration, audio_filter, q, index):
             "-x265-params", "pass=1:log-level=error",
             "-an", "-f", "null", "NUL",
         ]
-        r1 = subprocess.run(pass1, capture_output=True, text=True, cwd=DOWNLOAD_DIR)
+        r1 = subprocess.run(pass1, capture_output=True, text=True, cwd=work_dir)
         if r1.returncode != 0:
             raise RuntimeError("압축(1패스) 실패: " + (r1.stderr[-300:] if r1.stderr else "알 수 없는 오류"))
 
@@ -447,7 +472,7 @@ def compress_to_target(infile, target_bytes, duration, audio_filter, q, index):
             "-c:v", "libx265", "-b:v", f"{video_k}k", "-tag:v", "hvc1",
             "-x265-params", "pass=2:log-level=error",
         ] + af_args + ["-c:a", "aac", "-b:a", f"{audio_k}k", outfile]
-        r2 = subprocess.run(pass2, capture_output=True, text=True, cwd=DOWNLOAD_DIR)
+        r2 = subprocess.run(pass2, capture_output=True, text=True, cwd=work_dir)
         if r2.returncode != 0 or not os.path.isfile(outfile):
             raise RuntimeError("압축(2패스) 실패: " + (r2.stderr[-300:] if r2.stderr else "알 수 없는 오류"))
     else:
@@ -455,12 +480,12 @@ def compress_to_target(infile, target_bytes, duration, audio_filter, q, index):
         cmd = common_in + [
             "-c:v", "libx265", "-crf", "28", "-tag:v", "hvc1",
         ] + af_args + ["-c:a", "aac", "-b:a", f"{audio_k}k", outfile]
-        r = subprocess.run(cmd, capture_output=True, text=True, cwd=DOWNLOAD_DIR)
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=work_dir)
         if r.returncode != 0 or not os.path.isfile(outfile):
             raise RuntimeError("압축 실패: " + (r.stderr[-300:] if r.stderr else "알 수 없는 오류"))
 
     # 2-pass 통계 로그 정리
-    for log in glob.glob(os.path.join(DOWNLOAD_DIR, "x265_2pass.log*")):
+    for log in glob.glob(os.path.join(work_dir, "x265_2pass.log*")):
         try:
             os.remove(log)
         except OSError:
@@ -492,7 +517,7 @@ def apply_volume(filepath, audio_filter):
     return filepath
 
 
-def download_one(url, audio_filter, mode, q, index):
+def download_one(url, audio_filter, mode, q, index, save_dir):
     """한 URL을 받아 진행 상황을 큐(q)로 보고한다. 결과 dict 반환."""
     result = {}
 
@@ -515,7 +540,7 @@ def download_one(url, audio_filter, mode, q, index):
                 fmt = "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
 
             base_opts = {
-                "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
+                "outtmpl": os.path.join(save_dir, "%(title)s.%(ext)s"),
                 "quiet": True,
                 "no_warnings": True,
                 "noplaylist": True,
@@ -538,12 +563,12 @@ def download_one(url, audio_filter, mode, q, index):
             else:
                 # 720c: 화질 기준(CRF) 압축
                 target = None
-            compress_to_target(filename, target, info.get("duration"), audio_filter, q, index)
+            compress_to_target(filename, target, info.get("duration"), audio_filter, q, index, save_dir)
         else:
             ydl_opts = {
                 # FFmpeg 병합이 필요 없는 단일 파일(best) 중 720p 이하 mp4
                 "format": "best[height<=720][ext=mp4]/best[height<=720]",
-                "outtmpl": os.path.join(DOWNLOAD_DIR, "%(title)s.%(ext)s"),
+                "outtmpl": os.path.join(save_dir, "%(title)s.%(ext)s"),
                 "quiet": True,
                 "no_warnings": True,
                 "noplaylist": True,
@@ -582,8 +607,15 @@ def download():
     audio_filter = VOLUME_FILTERS.get(volume, VOLUME_FILTERS["auto"])
     mode = (data.get("mode") or "720").strip()
 
+    save_dir = (data.get("savepath") or "").strip() or DEFAULT_DOWNLOAD_DIR
+
     if not urls:
         return jsonify(ok=False, error="URL이 비어 있습니다."), 400
+
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+    except OSError as e:
+        return jsonify(ok=False, error=f"저장 폴더를 만들 수 없습니다: {save_dir} ({e})"), 400
 
     def sse(obj):
         return json.dumps(obj, ensure_ascii=False) + "\n"
@@ -600,7 +632,7 @@ def download():
             box = {}
 
             def worker():
-                box["result"] = download_one(url, audio_filter, mode, q, idx)
+                box["result"] = download_one(url, audio_filter, mode, q, idx, save_dir)
 
             t = threading.Thread(target=worker)
             t.start()
