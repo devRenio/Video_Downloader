@@ -1,28 +1,51 @@
+import configparser
 import glob
 import json
 import os
+import re
 import shutil
-import subprocess
-import sys
 import threading
 import webbrowser
+import winreg
 from queue import Queue
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
-from flask import Flask, render_template_string, request, jsonify, Response
+from flask import Flask, jsonify, request, Response
 
 app = Flask(__name__)
+app.json.ensure_ascii = False
 
-# 기준 폴더: exe(PyInstaller)면 exe 위치, 아니면 스크립트 위치.
-# (--onefile exe는 임시 폴더에 풀리므로 __file__ 대신 sys.executable을 써야 한다.)
-if getattr(sys, "frozen", False):
-    BASE_DIR = os.path.dirname(sys.executable)
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 한 요청에 너무 많은 주소를 넣으면 실수로 긴 작업이 시작되므로 상한을 둔다.
+MAX_URLS = 500
+# 폴더 경로가 길면 Windows MAX_PATH(260) 안에서 파일명을 만들 수 없다.
+MAX_DIR_LEN = 200
 
-# 저장 폴더를 따로 지정하지 않았을 때 쓰는 기본 폴더
-DEFAULT_DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
-os.makedirs(DEFAULT_DOWNLOAD_DIR, exist_ok=True)
+# 단일 mp4를 먼저 고른다. 없을 때만 720p 이하를 합친다.
+# 합치기는 스트림 복사라 재인코딩(음량·용량 압축)보다 훨씬 빠르다.
+FAST_FORMAT = (
+    "best[height<=720][ext=mp4][vcodec!=none][acodec!=none]"
+    "/best[height<=720][vcodec!=none][acodec!=none]"
+    "/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]"
+    "/bestvideo[height<=720]+bestaudio"
+    "/best[height<=720]"
+)
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "www.music.youtube.com",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+    "youtu.be",
+    "www.youtu.be",
+}
+
+# 한 번에 하나의 저장만 진행해, 같은 파일을 두 요청이 동시에 쓰지 않게 한다.
+DOWNLOAD_LOCK = threading.Lock()
 
 
 def find_ffmpeg():
@@ -31,32 +54,373 @@ def find_ffmpeg():
     if found:
         return found
 
-    candidates = []
     local = os.environ.get("LOCALAPPDATA", "")
-    if local:
-        candidates.append(os.path.join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe"))
-        candidates += glob.glob(
-            os.path.join(local, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "ffmpeg.exe"),
-            recursive=True,
-        )
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
+    if not local:
+        return None
+
+    candidates = [os.path.join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe")]
+    candidates += glob.glob(
+        os.path.join(local, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "ffmpeg.exe"),
+        recursive=True,
+    )
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
     return None
 
 
 FFMPEG_PATH = find_ffmpeg()
 FFMPEG_DIR = os.path.dirname(FFMPEG_PATH) if FFMPEG_PATH else None
 
-# 음량 옵션 → FFmpeg 오디오 필터
-# dynaudnorm: 단일 패스라 빠르고, 작은 소리를 동적으로 끌어올려 더 크게 들린다.
-VOLUME_FILTERS = {
-    "original": None,
-    "auto": "dynaudnorm=f=200:g=15:p=0.9:m=15",
-    "2": "volume=2.0",
-    "3": "volume=3.0",
-    "4": "volume=4.0",
-}
+
+def find_js_runtime():
+    """유튜브 서명 확인에 쓸 JS 런타임. Node를 우선하고, 없으면 deno, bun 순이다."""
+    for name in ("node", "deno", "bun"):
+        found = shutil.which(name)
+        if found:
+            return name, found
+
+    node = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "nodejs", "node.exe")
+    if os.path.isfile(node):
+        return "node", node
+    return None, None
+
+
+JS_RUNTIME_NAME, JS_RUNTIME_PATH = find_js_runtime()
+
+
+def extract_video_id(url):
+    """http(s) 유튜브 영상 주소에서 11자 영상 ID만 뽑는다. 그 외는 None."""
+    if not url or len(url) > 2000 or any(ord(ch) < 32 for ch in url):
+        return None
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host not in YOUTUBE_HOSTS and not host.endswith(".youtube.com") and not host.endswith(".youtube-nocookie.com"):
+        return None
+
+    if host in ("youtu.be", "www.youtu.be"):
+        video_id = parsed.path.strip("/").split("/")[0]
+        return video_id if VIDEO_ID_RE.match(video_id) else None
+
+    query = parse_qs(parsed.query)
+    video_values = query.get("v") or []
+    if video_values and VIDEO_ID_RE.match(video_values[0]):
+        return video_values[0]
+
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 2 and parts[0] in {"shorts", "embed", "live", "v"} and VIDEO_ID_RE.match(parts[1]):
+        return parts[1]
+    return None
+
+
+def canonical_url(video_id):
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def windows_downloads_dir():
+    """브라우저가 따로 지정하지 않았을 때 쓰는 Windows 다운로드 폴더."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            raw, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
+        path = os.path.normpath(os.path.expandvars(str(raw)))
+        if path:
+            return path
+    except OSError:
+        pass
+    return os.path.normpath(os.path.join(os.path.expanduser("~"), "Downloads"))
+
+
+def _chromium_download_dir(user_data_dir):
+    """download.default_directory만 읽는다. 다른 이름으로 저장한 마지막 폴더는 쓰지 않는다."""
+    if not user_data_dir or not os.path.isdir(user_data_dir):
+        return None
+
+    def from_prefs(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        directory = (data.get("download") or {}).get("default_directory")
+        if isinstance(directory, str) and directory.strip():
+            return os.path.normpath(os.path.expandvars(directory.strip()))
+        return None
+
+    profile = "Default"
+    try:
+        with open(os.path.join(user_data_dir, "Local State"), encoding="utf-8") as handle:
+            state = json.load(handle)
+        last = (state.get("profile") or {}).get("last_used")
+        if isinstance(last, str) and last.strip() and not any(ord(ch) < 32 or ch in '\\/:*?"<>|' for ch in last):
+            profile = last.strip()
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        pass
+
+    for name in (profile, "Default"):
+        found = from_prefs(os.path.join(user_data_dir, name, "Preferences"))
+        if found:
+            return found
+    return from_prefs(os.path.join(user_data_dir, "Preferences"))
+
+
+def _unescape_pref(value):
+    """prefs.js 문자열의 역슬래시 이스케이프만 푼다."""
+    out = []
+    index = 0
+    while index < len(value):
+        if value[index] != "\\" or index + 1 >= len(value):
+            out.append(value[index])
+            index += 1
+            continue
+        nxt = value[index + 1]
+        if nxt == "u" and index + 5 < len(value):
+            try:
+                out.append(chr(int(value[index + 2:index + 6], 16)))
+                index += 6
+                continue
+            except ValueError:
+                out.append(nxt)
+        elif nxt in ('\\', '"', "/"):
+            out.append("\\" if nxt == "\\" else nxt)
+        else:
+            out.append(nxt)
+        index += 2
+    return "".join(out)
+
+
+def _firefox_download_dir():
+    appdata = os.environ.get("APPDATA", "")
+    ini_path = os.path.join(appdata, "Mozilla", "Firefox", "profiles.ini")
+    if not os.path.isfile(ini_path):
+        return None
+    parser = configparser.RawConfigParser(strict=False)
+    try:
+        parser.read(ini_path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return None
+
+    base = os.path.join(appdata, "Mozilla", "Firefox")
+    profile_path = None
+    for section in parser.sections():
+        if parser.get(section, "Default", fallback="") != "1" or not parser.has_option(section, "Path"):
+            continue
+        path = parser.get(section, "Path")
+        if parser.get(section, "IsRelative", fallback="1") == "1":
+            profile_path = os.path.join(base, path)
+        else:
+            profile_path = path
+        break
+    if profile_path is None:
+        for section in parser.sections():
+            if section.startswith("Install") and parser.has_option(section, "Default"):
+                path = parser.get(section, "Default")
+                profile_path = path if os.path.isabs(path) else os.path.join(base, path)
+                break
+    if not profile_path:
+        return None
+
+    try:
+        with open(os.path.join(profile_path, "prefs.js"), encoding="utf-8") as handle:
+            prefs = handle.read()
+    except (OSError, UnicodeError):
+        return None
+
+    folder_match = re.search(r'user_pref\("browser\.download\.folderList",\s*(\d+)\)', prefs)
+    dir_match = re.search(r'user_pref\("browser\.download\.dir",\s*"((?:\\.|[^"\\])*)"\)', prefs)
+    folder_list = int(folder_match.group(1)) if folder_match else 1
+    if folder_list == 0:
+        return os.path.normpath(os.path.join(os.path.expanduser("~"), "Desktop"))
+    if folder_list == 2 and dir_match:
+        directory = _unescape_pref(dir_match.group(1))
+        if directory.strip():
+            return os.path.normpath(os.path.expandvars(directory))
+    return None
+
+
+def browser_download_dir(user_agent):
+    """요청을 보낸 브라우저의 기본 다운로드 폴더. 설정이 없으면 Windows 다운로드 폴더."""
+    ua = user_agent or ""
+    local = os.environ.get("LOCALAPPDATA", "")
+    appdata = os.environ.get("APPDATA", "")
+    if "Firefox/" in ua:
+        return _firefox_download_dir() or windows_downloads_dir()
+
+    if "Edg/" in ua:
+        candidates = [os.path.join(local, "Microsoft", "Edge", "User Data")]
+    elif "Whale/" in ua:
+        candidates = [os.path.join(local, "Naver", "Naver Whale", "User Data")]
+    elif "Brave" in ua:
+        candidates = [os.path.join(local, "BraveSoftware", "Brave-Browser", "User Data")]
+    elif "OPR/" in ua or "Opera" in ua:
+        candidates = [
+            os.path.join(appdata, "Opera Software", "Opera Stable"),
+            os.path.join(local, "Opera Software", "Opera Stable"),
+        ]
+    elif "Chrome/" in ua:
+        candidates = [os.path.join(local, "Google", "Chrome", "User Data")]
+    else:
+        candidates = []
+
+    for directory in candidates:
+        found = _chromium_download_dir(directory)
+        if found:
+            return found
+    return windows_downloads_dir()
+
+
+def resolve_save_dir(raw, user_agent=""):
+    """비우면 이 브라우저의 기본 다운로드 폴더. 입력값은 절대 경로로 정리한다."""
+    text = (raw or "").strip().strip('"')
+    if any(ord(ch) < 32 for ch in text):
+        raise ValueError("저장 경로에 사용할 수 없는 문자가 있습니다.")
+
+    raw_windows = text.replace("/", "\\")
+    if raw_windows.startswith("\\\\.\\") or raw_windows.startswith("\\\\?\\"):
+        raise ValueError("장치 경로는 저장 폴더로 쓸 수 없습니다.")
+
+    path = os.path.abspath(os.path.expanduser(text)) if text else browser_download_dir(user_agent)
+    path = os.path.normpath(path)
+    windows_path = path.replace("/", "\\")
+    if windows_path.startswith("\\\\.\\") or windows_path.startswith("\\\\?\\"):
+        raise ValueError("장치 경로는 저장 폴더로 쓸 수 없습니다.")
+    if len(path) > MAX_DIR_LEN:
+        raise ValueError("저장 경로가 너무 깁니다. 더 짧은 폴더를 지정해 주세요.")
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise ValueError("저장 경로가 폴더가 아닙니다.")
+
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"저장 폴더를 만들 수 없습니다: {path} ({exc})") from exc
+    return path
+
+
+def human_size(num_bytes):
+    if not num_bytes:
+        return ""
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.1f}{unit}"
+        size /= 1024
+    return f"{size:.1f}TB"
+
+
+def resolve_filepath(ydl, info):
+    """저장된 파일 경로를 찾는다. 후처리로 확장자가 바뀌는 경우는 없다."""
+    downloads = info.get("requested_downloads") or []
+    if downloads:
+        filepath = downloads[0].get("filepath") or downloads[0].get("_filename")
+        if filepath:
+            return filepath
+    filepath = info.get("filepath") or info.get("_filename")
+    if filepath:
+        return filepath
+    return ydl.prepare_filename(info)
+
+
+def ffmpeg_hint(message):
+    if FFMPEG_PATH:
+        return message
+    if "ffmpeg" in message.lower() or "merge" in message.lower():
+        return message + " 영상과 소리가 분리된 영상이라 FFmpeg가 필요합니다."
+    return message
+
+
+def runtime_hint(message):
+    if JS_RUNTIME_NAME:
+        return message
+    lowered = message.lower()
+    if "javascript runtime" in lowered or "n challenge" in lowered or "403" in message:
+        return message + " Node.js가 없어 유튜브 서명을 확인하지 못했습니다."
+    return message
+
+
+def eta_seconds(value):
+    """yt-dlp가 준 남은 시간(초). 숫자가 아니면 화면에 완료 시각을 그리지 않는다."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0 or value != value:
+        return None
+    return int(value)
+
+
+def download_one(url, q, index, save_dir):
+    """한 영상을 받아 진행 상황을 큐로 보고한다. 음량 조절과 재압축은 하지 않는다."""
+    result = {}
+
+    def hook(event):
+        status = event.get("status")
+        if status == "downloading":
+            q.put({
+                "type": "progress",
+                "index": index,
+                "percent": (event.get("_percent_str") or "").strip(),
+                "speed": (event.get("_speed_str") or "").strip(),
+                "eta": eta_seconds(event.get("eta")),
+            })
+        elif status == "finished":
+            q.put({"type": "progress", "index": index, "percent": "100%", "speed": ""})
+
+    def pp_hook(event):
+        if event.get("status") == "started":
+            q.put({"type": "postprocess", "index": index, "msg": "영상과 소리를 합치는 중..."})
+
+    ydl_opts = {
+        "format": FAST_FORMAT,
+        "paths": {"home": save_dir},
+        # 제목이 같아도 영상 ID로 구분하고, Windows에서 금지된 문자는 yt-dlp가 바꿔 준다.
+        "outtmpl": "%(title).50s [%(id)s].%(ext)s",
+        "windowsfilenames": True,
+        "restrictfilenames": False,
+        "quiet": True,
+        "no_warnings": True,
+        "no_color": True,
+        "noplaylist": True,
+        "overwrites": True,
+        "progress_hooks": [hook],
+        "postprocessor_hooks": [pp_hook],
+        "merge_output_format": "mp4",
+        # main 플레이어는 2026-11부터 서명 해석이 깨진다. tv 변형이 단일 파일을 안정적으로 준다.
+        "extractor_args": {"youtube": {"player_js_variant": ["tv"]}},
+    }
+    if FFMPEG_DIR:
+        ydl_opts["ffmpeg_location"] = FFMPEG_DIR
+    if JS_RUNTIME_NAME:
+        ydl_opts["js_runtimes"] = {JS_RUNTIME_NAME: {"path": JS_RUNTIME_PATH}}
+
+    try:
+        with DOWNLOAD_LOCK:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                filename = resolve_filepath(ydl, info)
+
+        if not filename or not os.path.isfile(filename):
+            raise RuntimeError("다운로드는 끝났지만 저장 파일을 찾지 못했습니다.")
+
+        result["ok"] = True
+        result["title"] = os.path.basename(filename)
+        result["size"] = human_size(os.path.getsize(filename))
+    except Exception as exc:
+        message = runtime_hint(ffmpeg_hint(str(exc))).strip()
+        if len(message) > 500:
+            message = message[:500]
+        result["ok"] = False
+        result["error"] = message
+    finally:
+        q.put({"type": "_end"})
+
+    return result
+
 
 PAGE = """
 <!DOCTYPE html>
@@ -88,11 +452,10 @@ PAGE = """
             backdrop-filter: blur(10px);
         }
         h1 { font-size: 24px; margin-bottom: 6px; }
-        .sub { color: #a0a0b8; font-size: 14px; margin-bottom: 28px; }
+        .sub { color: #a0a0b8; font-size: 14px; margin-bottom: 28px; line-height: 1.55; }
         label { display: block; font-size: 13px; color: #c0c0d0; margin-bottom: 8px; }
-        textarea {
+        textarea, input[type="text"] {
             width: 100%;
-            min-height: 110px;
             padding: 14px 16px;
             border-radius: 10px;
             border: 1px solid rgba(255, 255, 255, 0.15);
@@ -101,37 +464,10 @@ PAGE = """
             font-size: 14px;
             line-height: 1.6;
             outline: none;
-            resize: vertical;
-            transition: border-color 0.2s;
             font-family: inherit;
         }
-        textarea:focus { border-color: #6c63ff; }
-        input[type="text"] {
-            width: 100%;
-            padding: 14px 16px;
-            border-radius: 10px;
-            border: 1px solid rgba(255, 255, 255, 0.15);
-            background: rgba(0, 0, 0, 0.25);
-            color: #fff;
-            font-size: 14px;
-            outline: none;
-            transition: border-color 0.2s;
-            font-family: inherit;
-        }
-        input[type="text"]:focus { border-color: #6c63ff; }
-        select {
-            width: 100%;
-            margin-top: 16px;
-            padding: 14px 16px;
-            border-radius: 10px;
-            border: 1px solid rgba(255, 255, 255, 0.15);
-            background: rgba(0, 0, 0, 0.25);
-            color: #fff;
-            font-size: 15px;
-            outline: none;
-            cursor: pointer;
-        }
-        select:focus { border-color: #6c63ff; }
+        textarea { min-height: 140px; resize: vertical; }
+        textarea:focus, input[type="text"]:focus { border-color: #6c63ff; }
         button {
             width: 100%;
             margin-top: 18px;
@@ -147,7 +483,6 @@ PAGE = """
         }
         button:hover { transform: translateY(-1px); }
         button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
-
         #results { margin-top: 24px; display: none; }
         #results.show { display: block; }
         .item {
@@ -157,12 +492,7 @@ PAGE = """
             border: 1px solid rgba(255, 255, 255, 0.08);
             margin-bottom: 10px;
         }
-        .item .url {
-            font-size: 12px;
-            color: #b8b8cc;
-            word-break: break-all;
-            margin-bottom: 8px;
-        }
+        .item .url { font-size: 12px; color: #b8b8cc; word-break: break-all; margin-bottom: 8px; }
         .item .state { font-size: 13px; display: flex; align-items: center; gap: 8px; }
         .bar {
             height: 6px;
@@ -182,19 +512,19 @@ PAGE = """
         .item.fail { border-color: rgba(231, 76, 60, 0.4); }
         .item.fail .state { color: #ff9b8f; }
         .item.fail .err { font-size: 12px; color: #ff9b8f; margin-top: 6px; word-break: break-all; }
-
         .summary {
             margin-top: 18px;
             padding: 14px 16px;
             border-radius: 10px;
             font-size: 14px;
             display: none;
+            line-height: 1.5;
         }
         .summary.show { display: block; }
         .summary.allok { background: rgba(46, 204, 113, 0.15); color: #6ee7a0; }
         .summary.haserr { background: rgba(231, 76, 60, 0.12); color: #ffb4a8; }
         .summary ul { margin: 8px 0 0 18px; font-size: 13px; }
-
+        .summary .where { margin-top: 8px; font-size: 12px; word-break: break-all; }
         .spinner {
             display: inline-block;
             width: 14px; height: 14px;
@@ -204,77 +534,97 @@ PAGE = """
             animation: spin 0.8s linear infinite;
         }
         @keyframes spin { to { transform: rotate(360deg); } }
-        .path { font-size: 12px; color: #8888a0; margin-top: 18px; text-align: center; }
+        .path { font-size: 12px; color: #8888a0; margin-top: 18px; text-align: center; line-height: 1.5; word-break: break-all; }
     </style>
 </head>
 <body>
     <div class="card">
         <h1>YouTube 다운로더</h1>
-        <p class="sub">URL을 <b>한 줄에 하나씩</b> 넣으면 순서대로 모두 받습니다.</p>
+        <p class="sub">주소를 한 줄에 하나씩 넣으면 720p 이하 원본을 순서대로 저장합니다. 음량을 바꾸거나 다시 압축하지 않아 가장 빠르게 끝납니다.</p>
 
         <label for="urls">유튜브 URL (줄바꿈으로 여러 개)</label>
-        <textarea id="urls" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://www.youtube.com/watch?v=..."></textarea>
+        <textarea id="urls" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/..."></textarea>
 
-        <label for="mode" style="margin-top:16px;">화질 / 모드</label>
-        <select id="mode">
-            <option value="720">720p (원본 화질 · 빠름)</option>
-            <option value="720c">720p · 용량 압축 (화질 유지 · 더 작게)</option>
-            <option value="1080">1080p · 용량 압축 (720p 원본보다 작게 · 느림)</option>
-        </select>
+        <label for="savepath" style="margin-top:16px;">저장 폴더 (비우면 이 브라우저의 기본 다운로드 폴더)</label>
+        <input type="text" id="savepath" autocomplete="off" placeholder="비우면 이 브라우저의 기본 다운로드 폴더">
 
-        <label for="savepath" style="margin-top:16px;">저장 폴더 (비우면 기본 폴더)</label>
-        <input type="text" id="savepath" placeholder="예: C:\\Users\\이름\\Videos">
-
-        <label for="volume" style="margin-top:16px;">음량 조절</label>
-        <select id="volume">
-            <option value="auto">자동 음량 키우기 (권장 · 빠름)</option>
-            <option value="2">2배 키우기</option>
-            <option value="3">3배 키우기</option>
-            <option value="4">4배 키우기</option>
-            <option value="original">원본 그대로</option>
-        </select>
-
-        <button id="btn" onclick="startDownload()">다운로드</button>
+        <button id="btn" type="button">다운로드</button>
 
         <div id="results"></div>
         <div id="summary" class="summary"></div>
-        <p class="path">저장 폴더를 비우면 기본 폴더(downloads)에 저장됩니다.</p>
+        <p class="path" id="defaultDir"></p>
+        <p class="path" id="ffmpegNote"></p>
+        <p class="path" id="jsNote"></p>
     </div>
 
     <script>
+        const DEFAULT_DIR = __DEFAULT_DIR_JSON__;
+        const FFMPEG_OK = __FFMPEG_OK_JSON__;
+        const JS_NOTE = __JS_NOTE_JSON__;
+        const NL = String.fromCharCode(10);
+        const CR = String.fromCharCode(13);
+
         const btn = document.getElementById('btn');
         const urlsEl = document.getElementById('urls');
-        const modeEl = document.getElementById('mode');
-        const volumeEl = document.getElementById('volume');
         const savepathEl = document.getElementById('savepath');
         const resultsEl = document.getElementById('results');
         const summaryEl = document.getElementById('summary');
 
-        const items = {}; // index -> element refs
+        document.getElementById('defaultDir').textContent = '이 브라우저의 기본 다운로드 폴더: ' + DEFAULT_DIR;
+        document.getElementById('ffmpegNote').textContent = FFMPEG_OK
+            ? 'FFmpeg가 있으면, 단일 파일이 없는 영상만 합쳐서 저장합니다.'
+            : 'FFmpeg 없음: 단일 파일로 제공되는 영상만 저장됩니다.';
+        document.getElementById('jsNote').textContent = JS_NOTE;
+
+        const items = {};
+
+        function splitLines(raw) {
+            return raw.split(NL).map(function (line) {
+                return line.split(CR).join('').trim();
+            }).filter(Boolean);
+        }
 
         function makeItem(index, url) {
             const div = document.createElement('div');
             div.className = 'item';
-            div.innerHTML =
-                '<div class="url">' + (index) + '. ' + escapeHtml(url) + '</div>' +
-                '<div class="state"><span class="spinner"></span><span class="msg">대기 중...</span></div>' +
-                '<div class="bar"><div></div></div>';
+
+            const urlEl = document.createElement('div');
+            urlEl.className = 'url';
+            urlEl.textContent = index + '. ' + url;
+
+            const state = document.createElement('div');
+            state.className = 'state';
+            const spinner = document.createElement('span');
+            spinner.className = 'spinner';
+            const msg = document.createElement('span');
+            msg.className = 'msg';
+            msg.textContent = '대기 중...';
+            state.appendChild(spinner);
+            state.appendChild(msg);
+
+            const bar = document.createElement('div');
+            bar.className = 'bar';
+            const barFill = document.createElement('div');
+            bar.appendChild(barFill);
+
+            div.appendChild(urlEl);
+            div.appendChild(state);
+            div.appendChild(bar);
             resultsEl.appendChild(div);
-            items[index] = {
-                root: div,
-                msg: div.querySelector('.msg'),
-                state: div.querySelector('.state'),
-                bar: div.querySelector('.bar > div'),
-            };
+            items[index] = { root: div, msg: msg, state: state, bar: barFill };
         }
 
-        function escapeHtml(s) {
-            return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        async function readError(res) {
+            try {
+                const body = await res.json();
+                if (body && body.error) return body.error;
+            } catch (e) { /* 본문이 JSON이 아니면 아래 기본 문구를 쓴다. */ }
+            return '요청 실패 (' + res.status + ')';
         }
 
         async function startDownload() {
-            const raw = urlsEl.value.trim();
-            const urls = raw.split('\\n').map(s => s.trim()).filter(Boolean);
+            const urls = splitLines(urlsEl.value);
+            summaryEl.replaceChildren();
             if (urls.length === 0) {
                 summaryEl.className = 'summary show haserr';
                 summaryEl.textContent = 'URL을 한 줄에 하나씩 입력해 주세요.';
@@ -282,31 +632,30 @@ PAGE = """
             }
 
             btn.disabled = true;
-            resultsEl.innerHTML = '';
+            btn.textContent = '받는 중...';
+            resultsEl.replaceChildren();
             resultsEl.className = 'show';
             summaryEl.className = 'summary';
-            summaryEl.innerHTML = '';
-            for (const k in items) delete items[k];
-
-            urls.forEach((u, i) => makeItem(i + 1, u));
+            for (const key in items) delete items[key];
+            urls.forEach(function (url, i) { makeItem(i + 1, url); });
 
             try {
                 const res = await fetch('/download', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ urls, volume: volumeEl.value, mode: modeEl.value, savepath: savepathEl.value.trim() })
+                    body: JSON.stringify({ urls: urls, savepath: savepathEl.value.trim() })
                 });
+                if (!res.ok) throw new Error(await readError(res));
 
                 const reader = res.body.getReader();
                 const decoder = new TextDecoder();
                 let buffer = '';
-
                 while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    buffer += decoder.decode(value, { stream: true });
+                    const chunk = await reader.read();
+                    if (chunk.done) break;
+                    buffer += decoder.decode(chunk.value, { stream: true });
                     let nl;
-                    while ((nl = buffer.indexOf('\\n')) >= 0) {
+                    while ((nl = buffer.indexOf(NL)) >= 0) {
                         const line = buffer.slice(0, nl).trim();
                         buffer = buffer.slice(nl + 1);
                         if (line) handleEvent(JSON.parse(line));
@@ -314,10 +663,18 @@ PAGE = """
                 }
             } catch (e) {
                 summaryEl.className = 'summary show haserr';
-                summaryEl.textContent = '요청 실패: ' + e.message;
+                summaryEl.textContent = e.message || '요청 실패';
             } finally {
                 btn.disabled = false;
+                btn.textContent = '다운로드';
             }
+        }
+
+        function finishLabel(eta) {
+            if (typeof eta !== 'number' || !isFinite(eta) || eta < 0) return '';
+            const minutes = Math.ceil(eta / 60);
+            if (minutes < 1) return '1분 미만 후 완료';
+            return minutes + '분 후 완료';
         }
 
         function handleEvent(ev) {
@@ -328,270 +685,93 @@ PAGE = """
                     break;
                 case 'progress':
                     if (it) {
-                        it.msg.textContent = '다운로드 중 ' + (ev.percent || '') + (ev.speed ? ' (' + ev.speed + ')' : '');
+                        const extra = [];
+                        if (ev.speed) extra.push(ev.speed);
+                        const finish = finishLabel(ev.eta);
+                        if (finish) extra.push(finish);
+                        it.msg.textContent = '다운로드 중 ' + (ev.percent || '') + (extra.length ? ' (' + extra.join(', ') + ')' : '');
                         if (ev.percent) it.bar.style.width = ev.percent;
                     }
                     break;
                 case 'postprocess':
-                    if (it) { it.msg.textContent = ev.msg || '음량 처리 중...'; it.bar.style.width = '100%'; }
+                    if (it) {
+                        it.msg.textContent = ev.msg || '저장 마무리 중...';
+                        it.bar.style.width = '100%';
+                    }
                     break;
                 case 'success':
                     if (it) {
                         it.root.className = 'item ok';
-                        it.state.innerHTML = '<span class="msg">완료: ' + escapeHtml(ev.title) + (ev.size ? ' (' + ev.size + ')' : '') + '</span>';
+                        it.state.textContent = '완료: ' + ev.title + (ev.size ? ' (' + ev.size + ')' : '');
                         it.bar.style.width = '100%';
                     }
                     break;
                 case 'error':
                     if (it) {
                         it.root.className = 'item fail';
-                        it.state.innerHTML = '<span class="msg">실패</span>';
+                        it.state.textContent = '실패';
                         const err = document.createElement('div');
                         err.className = 'err';
-                        err.textContent = ev.error;
+                        err.textContent = ev.error || '알 수 없는 오류';
                         it.root.appendChild(err);
                     }
                     break;
                 case 'done':
-                    showSummary(ev.success, ev.failed);
+                    showSummary(ev.success || [], ev.failed || [], ev.save_dir || '');
                     break;
             }
         }
 
-        function showSummary(success, failed) {
-            const okN = success.length, failN = failed.length;
-            if (failN === 0) {
-                summaryEl.className = 'summary show allok';
-                summaryEl.textContent = '전체 완료! ' + okN + '개 모두 저장됨.';
-            } else {
-                summaryEl.className = 'summary show haserr';
-                let html = '완료 ' + okN + '개 / <b>실패 ' + failN + '개</b><br>실패한 항목:<ul>';
-                failed.forEach(f => { html += '<li>' + escapeHtml(f.url) + '</li>'; });
-                html += '</ul>';
-                summaryEl.innerHTML = html;
+        function showSummary(success, failed, saveDir) {
+            const failN = failed.length;
+            summaryEl.className = 'summary show ' + (failN === 0 ? 'allok' : 'haserr');
+            summaryEl.replaceChildren();
+
+            const head = document.createElement('div');
+            head.textContent = failN === 0
+                ? '전체 완료! ' + success.length + '개 모두 저장됨.'
+                : '완료 ' + success.length + '개 / 실패 ' + failN + '개';
+            summaryEl.appendChild(head);
+
+            if (failN) {
+                const ul = document.createElement('ul');
+                failed.forEach(function (item) {
+                    const li = document.createElement('li');
+                    li.textContent = item.url || '(주소 없음)';
+                    ul.appendChild(li);
+                });
+                summaryEl.appendChild(ul);
+            }
+            if (saveDir) {
+                const where = document.createElement('div');
+                where.className = 'where';
+                where.textContent = '저장 위치: ' + saveDir;
+                summaryEl.appendChild(where);
             }
         }
+
+        btn.addEventListener('click', startDownload);
     </script>
 </body>
 </html>
 """
 
 
+def render_page(default_dir):
+    if JS_RUNTIME_NAME:
+        js_note = "유튜브 서명 확인에 Node.js를 사용합니다."
+    else:
+        js_note = "Node.js가 없습니다. 일부 영상은 받지 못할 수 있습니다."
+    page = PAGE.replace("__DEFAULT_DIR_JSON__", json.dumps(default_dir, ensure_ascii=False))
+    page = page.replace("__FFMPEG_OK_JSON__", "true" if FFMPEG_PATH else "false")
+    page = page.replace("__JS_NOTE_JSON__", json.dumps(js_note, ensure_ascii=False))
+    return page
+
+
 @app.route("/")
 def index():
-    return render_template_string(PAGE)
-
-
-def human_size(num_bytes):
-    if not num_bytes:
-        return ""
-    for unit in ("B", "KB", "MB", "GB"):
-        if num_bytes < 1024:
-            return f"{num_bytes:.1f}{unit}"
-        num_bytes /= 1024
-    return f"{num_bytes:.1f}TB"
-
-
-def resolve_filepath(ydl, info):
-    """병합/후처리 후 실제 저장된 파일 경로를 최대한 정확히 찾는다."""
-    try:
-        reqs = info.get("requested_downloads")
-        if reqs and reqs[0].get("filepath"):
-            return reqs[0]["filepath"]
-    except Exception:
-        pass
-    return ydl.prepare_filename(info)
-
-
-def _fmt_size(f, duration):
-    s = f.get("filesize") or f.get("filesize_approx")
-    if s:
-        return s
-    tbr = f.get("tbr")
-    if tbr and duration:
-        return int(tbr * 1000 / 8 * duration)
-    return None
-
-
-def estimate_720p_size(info):
-    """이 영상을 720p로 받았을 때의 예상 파일 용량(byte)을 계산한다."""
-    formats = info.get("formats") or []
-    duration = info.get("duration")
-
-    videos = [f for f in formats if f.get("vcodec") not in (None, "none") and (f.get("height") or 0) <= 720]
-    if not videos:
-        return None
-    videos.sort(key=lambda f: ((f.get("height") or 0), (f.get("tbr") or 0)))
-    best_v = videos[-1]
-    vsize = _fmt_size(best_v, duration)
-    if vsize is None:
-        return None
-
-    # 영상 전용 포맷이면 오디오 용량을 더해 준다
-    if best_v.get("acodec") in (None, "none"):
-        audios = [f for f in formats if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
-        if audios:
-            audios.sort(key=lambda f: (f.get("abr") or f.get("tbr") or 0))
-            asize = _fmt_size(audios[-1], duration)
-            if asize:
-                vsize += asize
-    return vsize
-
-
-def compress_to_target(infile, target_bytes, duration, audio_filter, q, index, work_dir):
-    """1080p 파일을 HEVC 2-pass로 목표 용량에 맞춰 압축한다. 성공 시 결과 파일 경로 반환."""
-    base, _ = os.path.splitext(infile)
-    outfile = base + ".hevc.mp4"
-    audio_k = 128
-
-    use_two_pass = bool(target_bytes and duration)
-    if use_two_pass:
-        total_k = target_bytes * 8 / 1000 / duration  # kbps
-        video_k = int(total_k - audio_k)
-        if video_k < 150:
-            video_k = 150
-    else:
-        video_k = None  # CRF 모드
-
-    common_in = [FFMPEG_PATH, "-y", "-i", infile]
-    af_args = ["-af", audio_filter] if audio_filter else []
-
-    if use_two_pass:
-        q.put({"type": "postprocess", "index": index, "msg": f"1080p 압축 중 (1/2 패스, 목표 {human_size(target_bytes)})..."})
-        pass1 = common_in + [
-            "-c:v", "libx265", "-b:v", f"{video_k}k",
-            "-x265-params", "pass=1:log-level=error",
-            "-an", "-f", "null", "NUL",
-        ]
-        r1 = subprocess.run(pass1, capture_output=True, text=True, cwd=work_dir)
-        if r1.returncode != 0:
-            raise RuntimeError("압축(1패스) 실패: " + (r1.stderr[-300:] if r1.stderr else "알 수 없는 오류"))
-
-        q.put({"type": "postprocess", "index": index, "msg": "1080p 압축 중 (2/2 패스)..."})
-        pass2 = common_in + [
-            "-c:v", "libx265", "-b:v", f"{video_k}k", "-tag:v", "hvc1",
-            "-x265-params", "pass=2:log-level=error",
-        ] + af_args + ["-c:a", "aac", "-b:a", f"{audio_k}k", outfile]
-        r2 = subprocess.run(pass2, capture_output=True, text=True, cwd=work_dir)
-        if r2.returncode != 0 or not os.path.isfile(outfile):
-            raise RuntimeError("압축(2패스) 실패: " + (r2.stderr[-300:] if r2.stderr else "알 수 없는 오류"))
-    else:
-        q.put({"type": "postprocess", "index": index, "msg": "1080p 압축 중 (CRF)..."})
-        cmd = common_in + [
-            "-c:v", "libx265", "-crf", "28", "-tag:v", "hvc1",
-        ] + af_args + ["-c:a", "aac", "-b:a", f"{audio_k}k", outfile]
-        r = subprocess.run(cmd, capture_output=True, text=True, cwd=work_dir)
-        if r.returncode != 0 or not os.path.isfile(outfile):
-            raise RuntimeError("압축 실패: " + (r.stderr[-300:] if r.stderr else "알 수 없는 오류"))
-
-    # 2-pass 통계 로그 정리
-    for log in glob.glob(os.path.join(work_dir, "x265_2pass.log*")):
-        try:
-            os.remove(log)
-        except OSError:
-            pass
-
-    os.replace(outfile, infile)
-    return infile
-
-
-def apply_volume(filepath, audio_filter):
-    """FFmpeg로 오디오만 다시 인코딩해 음량을 조절한다. 영상 스트림은 그대로 복사."""
-    if not audio_filter or not FFMPEG_PATH:
-        return filepath
-
-    base, ext = os.path.splitext(filepath)
-    tmp = base + ".vol" + ext
-    cmd = [
-        FFMPEG_PATH, "-y", "-i", filepath,
-        "-af", audio_filter,
-        "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k",
-        tmp,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0 or not os.path.isfile(tmp):
-        raise RuntimeError("음량 처리 실패: " + (result.stderr[-300:] if result.stderr else "알 수 없는 오류"))
-
-    os.replace(tmp, filepath)
-    return filepath
-
-
-def download_one(url, audio_filter, mode, q, index, save_dir):
-    """한 URL을 받아 진행 상황을 큐(q)로 보고한다. 결과 dict 반환."""
-    result = {}
-
-    def hook(d):
-        if d.get("status") == "downloading":
-            q.put({
-                "type": "progress",
-                "index": index,
-                "percent": (d.get("_percent_str") or "").strip(),
-                "speed": (d.get("_speed_str") or "").strip(),
-            })
-        elif d.get("status") == "finished":
-            q.put({"type": "progress", "index": index, "percent": "100%", "speed": ""})
-
-    try:
-        if mode in ("1080", "720c"):
-            if mode == "1080":
-                fmt = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
-            else:
-                fmt = "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
-
-            base_opts = {
-                "outtmpl": os.path.join(save_dir, "%(title)s.%(ext)s"),
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "progress_hooks": [hook],
-                "merge_output_format": "mp4",
-                "format": fmt,
-            }
-            if FFMPEG_DIR:
-                base_opts["ffmpeg_location"] = FFMPEG_DIR
-
-            with yt_dlp.YoutubeDL(base_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = resolve_filepath(ydl, info)
-
-            if mode == "1080":
-                # 720p 원본보다 확실히 작게: 목표 용량 기반 2-pass
-                target = estimate_720p_size(info)
-                if target:
-                    target = int(target * 0.9)
-            else:
-                # 720c: 화질 기준(CRF) 압축
-                target = None
-            compress_to_target(filename, target, info.get("duration"), audio_filter, q, index, save_dir)
-        else:
-            ydl_opts = {
-                # FFmpeg 병합이 필요 없는 단일 파일(best) 중 720p 이하 mp4
-                "format": "best[height<=720][ext=mp4]/best[height<=720]",
-                "outtmpl": os.path.join(save_dir, "%(title)s.%(ext)s"),
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "progress_hooks": [hook],
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = resolve_filepath(ydl, info)
-            if audio_filter:
-                q.put({"type": "postprocess", "index": index, "msg": "음량 처리 중..."})
-                apply_volume(filename, audio_filter)
-
-        size = os.path.getsize(filename) if os.path.isfile(filename) else 0
-        result["ok"] = True
-        result["title"] = os.path.basename(filename)
-        result["size"] = human_size(size)
-    except Exception as e:
-        result["ok"] = False
-        result["error"] = str(e)
-    finally:
-        q.put({"type": "_end"})
-
-    return result
+    default_dir = browser_download_dir(request.headers.get("User-Agent", ""))
+    return Response(render_page(default_dir), mimetype="text/html; charset=utf-8")
 
 
 @app.route("/download", methods=["POST"])
@@ -599,23 +779,30 @@ def download():
     data = request.get_json(silent=True) or {}
     raw_urls = data.get("urls")
     if raw_urls is None:
-        single = (data.get("url") or "")
+        single = data.get("url") or ""
         raw_urls = [single] if single else []
-    urls = [u.strip() for u in raw_urls if u and u.strip()]
+    if not isinstance(raw_urls, list):
+        return jsonify(ok=False, error="URL 목록 형식이 올바르지 않습니다."), 400
 
-    volume = (data.get("volume") or "auto").strip()
-    audio_filter = VOLUME_FILTERS.get(volume, VOLUME_FILTERS["auto"])
-    mode = (data.get("mode") or "720").strip()
-
-    save_dir = (data.get("savepath") or "").strip() or DEFAULT_DOWNLOAD_DIR
+    urls = []
+    for item in raw_urls:
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                urls.append(text)
 
     if not urls:
         return jsonify(ok=False, error="URL이 비어 있습니다."), 400
+    if len(urls) > MAX_URLS:
+        return jsonify(ok=False, error=f"한 번에 {MAX_URLS}개까지만 받을 수 있습니다."), 400
 
     try:
-        os.makedirs(save_dir, exist_ok=True)
-    except OSError as e:
-        return jsonify(ok=False, error=f"저장 폴더를 만들 수 없습니다: {save_dir} ({e})"), 400
+        save_dir = resolve_save_dir(
+            data.get("savepath") if isinstance(data.get("savepath"), str) else "",
+            request.headers.get("User-Agent", ""),
+        )
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
 
     def sse(obj):
         return json.dumps(obj, ensure_ascii=False) + "\n"
@@ -628,14 +815,22 @@ def download():
         for idx, url in enumerate(urls, start=1):
             yield sse({"type": "start", "index": idx, "total": total, "url": url})
 
+            video_id = extract_video_id(url)
+            if not video_id:
+                message = "유튜브 영상 주소만 받을 수 있습니다. (watch, youtu.be, shorts)"
+                failed.append({"url": url, "error": message})
+                yield sse({"type": "error", "index": idx, "url": url, "error": message})
+                continue
+
             q = Queue()
             box = {}
+            target = canonical_url(video_id)
 
-            def worker():
-                box["result"] = download_one(url, audio_filter, mode, q, idx, save_dir)
+            def worker(target_url=target, item_index=idx):
+                box["result"] = download_one(target_url, q, item_index, save_dir)
 
-            t = threading.Thread(target=worker)
-            t.start()
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
 
             while True:
                 msg = q.get()
@@ -643,17 +838,22 @@ def download():
                     break
                 yield sse(msg)
 
-            t.join()
+            thread.join()
             result = box.get("result", {"ok": False, "error": "알 수 없는 오류"})
-
             if result.get("ok"):
                 success.append(result["title"])
-                yield sse({"type": "success", "index": idx, "title": result["title"], "size": result.get("size", "")})
+                yield sse({
+                    "type": "success",
+                    "index": idx,
+                    "title": result["title"],
+                    "size": result.get("size", ""),
+                })
             else:
-                failed.append({"url": url, "error": result.get("error", "")})
-                yield sse({"type": "error", "index": idx, "url": url, "error": result.get("error", "")})
+                error = result.get("error", "알 수 없는 오류")
+                failed.append({"url": url, "error": error})
+                yield sse({"type": "error", "index": idx, "url": url, "error": error})
 
-        yield sse({"type": "done", "success": success, "failed": failed})
+        yield sse({"type": "done", "success": success, "failed": failed, "save_dir": save_dir})
 
     return Response(generate(), mimetype="application/x-ndjson")
 
@@ -663,7 +863,6 @@ def open_browser():
 
 
 if __name__ == "__main__":
-    # 실행 시 브라우저 자동 열기 (reloader 중복 실행 방지)
     if not os.environ.get("WERKZEUG_RUN_MAIN"):
         threading.Timer(1.0, open_browser).start()
     app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
