@@ -59,10 +59,10 @@ def find_ffmpeg():
         return None
 
     candidates = [os.path.join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe")]
-    candidates += glob.glob(
-        os.path.join(local, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "ffmpeg.exe"),
-        recursive=True,
-    )
+        candidates += glob.glob(
+            os.path.join(local, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "ffmpeg.exe"),
+            recursive=True,
+        )
     for candidate in candidates:
         if os.path.isfile(candidate):
             return candidate
