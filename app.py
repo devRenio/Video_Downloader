@@ -378,6 +378,11 @@ def compose_filename(path):
     return destination
 
 
+def retry_sleep(attempt):
+    """끊긴 연결을 바로 다시 두드리지 않도록 재시도 간격을 늘린다."""
+    return min(20, 2 ** min(attempt, 4))
+
+
 def download_one(url, q, index, save_dir):
     """한 영상을 받아 진행 상황을 큐로 보고한다. 음량 조절과 재압축은 하지 않는다."""
     result = {}
@@ -411,6 +416,14 @@ def download_one(url, q, index, save_dir):
         "no_color": True,
         "noplaylist": True,
         "overwrites": True,
+        # 유튜브가 10MB 근처에서 연결을 끊는 경우가 있다. 작게 나눠 이어 받고, 느리면 주소를 다시 받는다.
+        "continuedl": True,
+        "retries": 30,
+        "fragment_retries": 30,
+        "socket_timeout": 30,
+        "http_chunk_size": 1024 * 1024,
+        "throttledratelimit": 100 * 1024,
+        "retry_sleep_functions": {"http": retry_sleep, "fragment": retry_sleep},
         "progress_hooks": [hook],
         "postprocessor_hooks": [pp_hook],
         "merge_output_format": "mp4",
