@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import threading
+import unicodedata
 import webbrowser
 import winreg
 from queue import Queue
@@ -59,10 +60,10 @@ def find_ffmpeg():
         return None
 
     candidates = [os.path.join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe")]
-        candidates += glob.glob(
-            os.path.join(local, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "ffmpeg.exe"),
-            recursive=True,
-        )
+    candidates += glob.glob(
+        os.path.join(local, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "ffmpeg.exe"),
+        recursive=True,
+    )
     for candidate in candidates:
         if os.path.isfile(candidate):
             return candidate
@@ -354,6 +355,29 @@ def eta_seconds(value):
     return int(value)
 
 
+def title_limit(save_dir):
+    """전체 경로가 Windows MAX_PATH에 닿지 않는 선에서 제목을 남긴다."""
+    room = 240 - len(os.path.abspath(save_dir))
+    if room < 40:
+        return 40
+    if room > 120:
+        return 120
+    return room
+
+
+def compose_filename(path):
+    """저장 파일명을 조합형 한글로 맞춘다. 자모로 풀린 이름은 더 길어져 잘린다."""
+    directory, name = os.path.split(path)
+    composed = unicodedata.normalize("NFC", name)
+    if composed == name:
+        return path
+    destination = os.path.join(directory, composed)
+    if os.path.exists(destination):
+        return path
+    os.replace(path, destination)
+    return destination
+
+
 def download_one(url, q, index, save_dir):
     """한 영상을 받아 진행 상황을 큐로 보고한다. 음량 조절과 재압축은 하지 않는다."""
     result = {}
@@ -378,8 +402,8 @@ def download_one(url, q, index, save_dir):
     ydl_opts = {
         "format": FAST_FORMAT,
         "paths": {"home": save_dir},
-        # 제목이 같아도 영상 ID로 구분하고, Windows에서 금지된 문자는 yt-dlp가 바꿔 준다.
-        "outtmpl": "%(title).50s [%(id)s].%(ext)s",
+        # U는 제목을 조합형 한글로 만든 뒤 길이를 제한한다. 영상 코드는 붙이지 않는다.
+        "outtmpl": f"%(title).{title_limit(save_dir)}U.%(ext)s",
         "windowsfilenames": True,
         "restrictfilenames": False,
         "quiet": True,
@@ -402,7 +426,7 @@ def download_one(url, q, index, save_dir):
         with DOWNLOAD_LOCK:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=True)
-                filename = resolve_filepath(ydl, info)
+                filename = compose_filename(resolve_filepath(ydl, info))
 
         if not filename or not os.path.isfile(filename):
             raise RuntimeError("다운로드는 끝났지만 저장 파일을 찾지 못했습니다.")
